@@ -147,25 +147,40 @@ export default function HomePage() {
   }, []);
 
   // Fetch products by category on mount
+  // La API responde con `{ error }` cuando falla (por ejemplo si la BD no
+  // responde), así que se valida la respuesta antes de guardarla: si no es
+  // un array se deja la lista vacía en vez de romper el renderizado.
   useEffect(() => {
+    let alive = true;
     fetch('/api/reservations/products')
-      .then(r => r.json())
-      .then(d => { setProductsByCategory(d); setProductsLoading(false); })
-      .catch(() => setProductsLoading(false));
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((d: unknown) => {
+        if (!alive) return;
+        setProductsByCategory(Array.isArray(d) ? (d as ProductsByCategory[]) : []);
+      })
+      .catch(() => { if (alive) setProductsByCategory([]); })
+      .finally(() => { if (alive) setProductsLoading(false); });
+    return () => { alive = false; };
   }, []);
 
   const fmtPrice = (n: number) => `$${new Intl.NumberFormat('es-DO', { minimumFractionDigits: 2 }).format(n)}`;
 
   // ── Filter & Search ──
+  // Siempre un array, aunque llegue un dato inesperado del servidor
+  const categories = useMemo(
+    () => (Array.isArray(productsByCategory) ? productsByCategory : []),
+    [productsByCategory]
+  );
+
   const allCategories = useMemo(() => {
-    return productsByCategory.map(c => ({ id: c.category_id, name: c.category_name }));
-  }, [productsByCategory]);
+    return categories.map(c => ({ id: c.category_id, name: c.category_name }));
+  }, [categories]);
 
   const filteredProducts = useMemo(() => {
-    if (!searchQuery && !selectedCategory) return productsByCategory;
+    if (!searchQuery && !selectedCategory) return categories;
 
     const q = searchQuery.toLowerCase().trim();
-    return productsByCategory
+    return categories
       .map(cat => {
         // If a category filter is active, skip non-matching categories
         if (selectedCategory && cat.category_id !== selectedCategory) return null;
@@ -182,7 +197,7 @@ export default function HomePage() {
         return { ...cat, products: filtered };
       })
       .filter((c): c is ProductsByCategory => c !== null);
-  }, [productsByCategory, searchQuery, selectedCategory]);
+  }, [categories, searchQuery, selectedCategory]);
 
   async function handleCartReservation(e: React.FormEvent) {
     e.preventDefault();
