@@ -57,6 +57,50 @@ export const GET = handle(async (req: Request) => {
   const baseExpr = (col: string, alias = 's') =>
     `CASE WHEN ${alias}.currency_code IS NOT NULL AND ${alias}.currency_code!='' AND ${alias}.currency_code!=(SELECT code FROM currencies WHERE is_base=1 AND active=1 LIMIT 1) THEN ${alias}.${col}*COALESCE(${alias}.exchange_rate,1) ELSE ${alias}.${col} END`;
 
+  /**
+   * Agrega a cada producto su desglose NATIVO por moneda (cantidad e importe
+   * expresados en la moneda de la línea de venta). Reutiliza el mismo FROM y
+   * filtros que la consulta de totales, añadiendo el código de la moneda base
+   * como primer parámetro.
+   */
+  const withCurrencyBreakdown = async (
+    rows: Record<string, unknown>[],
+    from: string,
+    params: unknown[],
+    baseCode: string
+  ): Promise<Record<string, unknown>[]> => {
+    const curRows = await query<{ id: string; code: string; quantity: number; amount: number }>(
+      `SELECT si.product_id AS id,
+              COALESCE(NULLIF(si.currency_code,''), ?) AS code,
+              SUM(si.quantity) AS quantity,
+              SUM(si.quantity * si.unit_price) AS amount
+       ${from}
+       GROUP BY si.product_id, code`,
+      [baseCode, ...params]
+    );
+    const byProduct = new Map<string, Record<string, { quantity: number; amount: number }>>();
+    for (const r of curRows) {
+      const id = String(r.id ?? '');
+      const map = byProduct.get(id) ?? {};
+      map[String(r.code ?? '')] = {
+        quantity: Number(r.quantity ?? 0),
+        amount: Number(r.amount ?? 0),
+      };
+      byProduct.set(id, map);
+    }
+    const names = await query<{ code: string; name: string; symbol: string }>(
+      'SELECT code, name, symbol FROM currencies'
+    );
+    const currencyNames: Record<string, { name: string; symbol: string }> = {};
+    for (const c of names) currencyNames[c.code] = { name: c.name, symbol: c.symbol };
+    return rows.map(r => ({
+      ...r,
+      currency_breakdown: byProduct.get(String(r.id ?? '')) ?? {},
+      currency_names: currencyNames,
+      base_code: baseCode,
+    }));
+  };
+
   if (type === 'dashboard') {
     // El reporte general (ganancia neta, gastos, deudas) es solo para roles de gestión
     if (user.role === 'seller') return forbidden('Este reporte no está disponible para vendedores');
@@ -282,6 +326,9 @@ export const GET = handle(async (req: Request) => {
           [...(locationId ? [locationId] : []), ...shiftWinParams]
         );
 
+        const baseRowsShift = await query<{ code: string }>('SELECT code FROM currencies WHERE is_base=1 AND active=1 LIMIT 1');
+        const baseCodeShift = String(baseRowsShift[0]?.code ?? '');
+
         const result: Record<string, unknown>[] = [];
         for (const sh of shifts) {
           const openedUtc = String(sh.opened_at_utc ?? '');
@@ -324,6 +371,17 @@ export const GET = handle(async (req: Request) => {
             ),
           ]);
 
+          // Ventas del turno por moneda de la venta, en su valor NATIVO
+          const curRows = await query<{ code: string; total: number }>(
+            `SELECT COALESCE(NULLIF(s.currency_code,''), ?) AS code, SUM(s.total) AS total
+             FROM sales s
+             WHERE s.date BETWEEN ? AND ? AND s.status!='cancelled'${locationId ? ' AND s.pos_id = ?' : ''}
+             GROUP BY code`,
+            [baseCodeShift, fromLocal, toLocal, ...(locationId ? [locationId] : [])]
+          );
+          const currencyBreakdown: Record<string, number> = {};
+          for (const cr of curRows) currencyBreakdown[String(cr.code ?? '')] = Number(cr.total ?? 0);
+
           const total = Number(saleAgg[0]?.total ?? 0);
           result.push({
             date: openedLocal.slice(0, 10),
@@ -345,7 +403,8 @@ export const GET = handle(async (req: Request) => {
             customer_payments: Number(cpAgg[0]?.total ?? 0),
             expenses: Number(expAgg[0]?.total ?? 0),
             register_net: Number(regAgg[0]?.total ?? 0),
-            currency_breakdown: {},
+            currency_breakdown: currencyBreakdown,
+            base_code: baseCodeShift,
           });
         }
         return result;
@@ -481,7 +540,7 @@ export const GET = handle(async (req: Request) => {
                p.currency_code, p.notes AS payment_notes,
                cur2.currency_type AS currency_type,
                p.date AS payment_date, s.id AS sale_id, s.date AS sale_date,
-               pr.name AS product_name, si.quantity, si.unit_price,
+               pr.name AS product_name, si.quantity, si.unit_price, si.currency_code AS item_currency_code,
                c.name AS customer_name, c.phone AS customer_phone
         FROM payments p
         JOIN sales s ON s.id = p.sale_id
@@ -521,6 +580,8 @@ export const GET = handle(async (req: Request) => {
           quantity: Number(r.quantity ?? 0),
           unit_price: Number(r.unit_price ?? 0),
           subtotal: Number(r.quantity ?? 0) * Number(r.unit_price ?? 0),
+          // Moneda en la que está expresado el precio de la línea de producto
+          item_currency_code: r.item_currency_code ? String(r.item_currency_code) : (baseCode || null),
           amount_transfer: Number(r.amount_transfer ?? 0),
           // Monto convertido a la moneda base con la tasa congelada del pago
           amount_transfer_base: Number(r.amount_transfer_base ?? 0),
@@ -578,30 +639,40 @@ export const GET = handle(async (req: Request) => {
     const fromDate = searchParams.get('from');
     const toDate = searchParams.get('to');
     const data = await cachedReport('top_products', user.id, locationId, days, async () => {
-      let sql = `
-        SELECT p.id, p.name AS product_name, p.unit,
-               c.name AS category_name,
-               SUM(si.quantity) AS quantity,
-               COUNT(DISTINCT s.id) AS sales_count,
-               SUM(si.quantity * ${baseExpr('unit_price', 'si')}) AS total_base,
-               SUM(si.quantity * ${baseExpr('cost', 'si')}) AS cost_base,
-               SUM(si.quantity * (${baseExpr('unit_price', 'si')} - ${baseExpr('cost', 'si')})) AS profit_base
+      const baseRows = await query<{ code: string }>('SELECT code FROM currencies WHERE is_base=1 AND active=1 LIMIT 1');
+      const baseCode = String(baseRows[0]?.code ?? '');
+      // FROM + filtros compartidos por la consulta de totales (en base) y la del
+      // desglose nativo por moneda.
+      let from = `
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         JOIN products p ON p.id = si.product_id
         LEFT JOIN categories c ON c.id = p.category_id`;
       const tp: unknown[] = [];
       if (locationId) {
-        sql += ` JOIN location_movements lm ON lm.reference_id = s.id AND lm.type='venta' AND lm.location_id = ?`;
+        from += ` JOIN location_movements lm ON lm.reference_id = s.id AND lm.type='venta' AND lm.location_id = ?`;
         tp.push(locationId);
       }
-      sql += fromDate && toDate
+      from += fromDate && toDate
         ? ` WHERE s.date BETWEEN ? AND ? AND s.status != 'cancelled'`
         : ` WHERE s.date >= DATE_SUB(NOW(), INTERVAL ? DAY) AND s.status != 'cancelled'`;
       tp.push(...(fromDate && toDate ? [fromDate, toDate + ' 23:59:59'] : [days]));
-      sql += ` GROUP BY p.id, p.name, p.unit, c.name
-               ORDER BY quantity DESC, total_base DESC`;
-      return query(sql, tp);
+
+      const rows = await query<Record<string, unknown>>(
+        `SELECT p.id, p.name AS product_name, p.unit,
+                c.name AS category_name,
+                SUM(si.quantity) AS quantity,
+                COUNT(DISTINCT s.id) AS sales_count,
+                SUM(si.quantity * ${baseExpr('unit_price', 'si')}) AS total_base,
+                SUM(si.quantity * ${baseExpr('cost', 'si')}) AS cost_base,
+                SUM(si.quantity * (${baseExpr('unit_price', 'si')} - ${baseExpr('cost', 'si')})) AS profit_base
+         ${from}
+         GROUP BY p.id, p.name, p.unit, c.name
+         ORDER BY quantity DESC, total_base DESC`,
+        tp
+      );
+
+      return withCurrencyBreakdown(rows, from, tp, baseCode);
     }, `${fromDateCacheKey(searchParams)}|${toDateCacheKey(searchParams)}`);
     return ok(data);
   }
@@ -614,30 +685,40 @@ export const GET = handle(async (req: Request) => {
     const day = (searchParams.get('day') ?? '').trim();
     const dayMatch = /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : '';
     const data = await cachedReport('day_products', user.id, locationId, days, async () => {
-      let sql = `
-        SELECT p.id, p.name AS product_name, p.unit,
-               c.name AS category_name,
-               SUM(si.quantity) AS quantity,
-               COUNT(DISTINCT s.id) AS sales_count,
-               SUM(si.quantity * ${baseExpr('unit_price', 'si')}) AS total_base
+      const baseRows = await query<{ code: string }>('SELECT code FROM currencies WHERE is_base=1 AND active=1 LIMIT 1');
+      const baseCode = String(baseRows[0]?.code ?? '');
+      // FROM + filtros compartidos por la consulta de totales (en base) y la del
+      // desglose nativo por moneda.
+      let from = `
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         JOIN products p ON p.id = si.product_id
         LEFT JOIN categories c ON c.id = p.category_id`;
       const dp: unknown[] = [];
       if (locationId) {
-        sql += ` JOIN location_movements lm ON lm.reference_id = s.id AND lm.type='venta' AND lm.location_id = ?`;
+        from += ` JOIN location_movements lm ON lm.reference_id = s.id AND lm.type='venta' AND lm.location_id = ?`;
         dp.push(locationId);
       }
       if (dayMatch) {
-        sql += ` WHERE s.date >= ? AND s.date <= ? AND s.status != 'cancelled'`;
+        from += ` WHERE s.date >= ? AND s.date <= ? AND s.status != 'cancelled'`;
         dp.push(`${dayMatch} 00:00:00`, `${dayMatch} 23:59:59`);
       } else {
-        sql += ` WHERE DATE(s.date) = CURDATE() AND s.status != 'cancelled'`;
+        from += ` WHERE DATE(s.date) = CURDATE() AND s.status != 'cancelled'`;
       }
-      sql += ` GROUP BY p.id, p.name, p.unit, c.name
-               ORDER BY quantity DESC, total_base DESC`;
-      return query(sql, dp);
+
+      const rows = await query<Record<string, unknown>>(
+        `SELECT p.id, p.name AS product_name, p.unit,
+                c.name AS category_name,
+                SUM(si.quantity) AS quantity,
+                COUNT(DISTINCT s.id) AS sales_count,
+                SUM(si.quantity * ${baseExpr('unit_price', 'si')}) AS total_base
+         ${from}
+         GROUP BY p.id, p.name, p.unit, c.name
+         ORDER BY quantity DESC, total_base DESC`,
+        dp
+      );
+
+      return withCurrencyBreakdown(rows, from, dp, baseCode);
     }, dayMatch);
     return ok(data);
   }

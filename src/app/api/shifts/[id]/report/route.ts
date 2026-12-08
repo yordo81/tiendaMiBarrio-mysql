@@ -101,23 +101,73 @@ export const GET = handle(async (_req: Request, ctx) => {
   // ── Ingresos: abonos de clientes (guardados en UTC) ──
   // Vinculados a una venta → se atribuyen a la caja de esa venta;
   // abonos sueltos (sin venta) cuentan en todos los turnos.
-  const customerPayments = await query<Record<string, unknown>>(
-    `SELECT cp.id, cp.amount, cp.method, cp.date, cp.notes, c.name AS customer_name
+  // `customer_payments.amount` está en la moneda del abono (`currency_code`) y
+  // `exchange_rate` es la tasa congelada (1 moneda = X base). Se devuelven el
+  // monto nativo y el equivalente en base para el desglose por moneda.
+  const customerPaymentsRaw = await query<Record<string, unknown>>(
+    `SELECT cp.id, cp.amount, cp.currency_code, cp.exchange_rate, cp.method, cp.date, cp.notes,
+            c.name AS customer_name
      FROM customer_payments cp
      LEFT JOIN customers c ON c.id = cp.customer_id
      LEFT JOIN sales s ON s.id = cp.sale_id
      WHERE cp.date BETWEEN ? AND ? AND (cp.sale_id IS NULL OR s.pos_id = ?)`,
     [fromUtc, toUtc, shift.pos_id]
   );
+  const customerPayments = customerPaymentsRaw.map(cp => {
+    const rate = Number(cp.exchange_rate ?? 1) || 1;
+    const amount = Number(cp.amount ?? 0);
+    return {
+      ...cp,
+      currency_code: cp.currency_code ? String(cp.currency_code) : (baseCurrency || null),
+      amount_native: r2(amount),
+      amount_base: r2(amount * rate),
+    };
+  });
 
   // ── Egresos: gastos (guardados en UTC), SOLO de la caja del turno ──
-  const expenses = await query<Record<string, unknown>>(
-    `SELECT e.id, e.description, e.amount, e.payment_method, e.date, ec.name AS category_name
+  // `expenses.amount` ya está en moneda base; el monto nativo vive en
+  // `currency_amount` y, en los gastos mixtos multi-moneda, en `mixed_parts`
+  // ([{code, amount, rate, method}]). Se devuelve ese desglose por moneda.
+  const expensesRaw = await query<Record<string, unknown>>(
+    `SELECT e.id, e.description, e.amount, e.payment_method, e.currency_code,
+            e.currency_amount, e.exchange_rate, e.mixed_parts, e.date,
+            ec.name AS category_name
      FROM expenses e
      LEFT JOIN expense_categories ec ON ec.id = e.category_id
      WHERE e.date BETWEEN ? AND ? AND e.pos_id = ?`,
     [fromUtc, toUtc, shift.pos_id]
   );
+  const expenses = expensesRaw.map(e => {
+    const amountBase = r2(Number(e.amount ?? 0));
+    let parts: { code: string; amount: number }[] = [];
+    const rawParts = e.mixed_parts as unknown;
+    const partsText = typeof rawParts === 'string' ? rawParts : (rawParts ? JSON.stringify(rawParts) : '');
+    if (partsText.trim()) {
+      try {
+        const parsed = JSON.parse(partsText) as { code?: string | null; amount?: number }[];
+        if (Array.isArray(parsed)) {
+          parts = parsed.map(p => ({
+            code: String(p.code ?? baseCurrency ?? ''),
+            amount: r2(Number(p.amount ?? 0)),
+          }));
+        }
+      } catch {
+        // Gasto mixto sin desglose válido: se trata como una sola moneda
+      }
+    }
+    if (parts.length === 0) {
+      const code = e.currency_code ? String(e.currency_code) : (baseCurrency || '');
+      const native = e.currency_amount != null ? r2(Number(e.currency_amount)) : amountBase;
+      parts = [{ code, amount: native }];
+    }
+    return {
+      ...e,
+      amount_base: amountBase,
+      currency_code: parts.length === 1 ? parts[0].code : null,
+      amount_native: parts.length === 1 ? parts[0].amount : null,
+      currency_breakdown: parts,
+    };
+  });
 
   // ── Egresos: compras de inventario (movimientos de caja tipo purchase) ──
   // Se atribuyen al turno cuando tienen shift_id (y a ninguno si son de otra caja).
@@ -127,6 +177,26 @@ export const GET = handle(async (_req: Request, ctx) => {
      WHERE cr.type = 'purchase' AND cr.date BETWEEN ? AND ? AND (cr.shift_id IS NULL OR cr.shift_id = ?)`,
     [fromUtc, toUtc, shift.id]
   );
+  // Desglose por moneda de las compras de inventario del turno.
+  // `purchases.total_cost` está en base y el precio unitario en la moneda de la
+  // compra, así que el monto nativo es cantidad × precio unitario.
+  const purchasesByCurrency = (await query<{
+    code: string; total_base: number; total_native: number; count: number;
+  }>(
+    `SELECT COALESCE(NULLIF(currency_code,''), ?) AS code,
+            SUM(total_cost) AS total_base,
+            SUM(unit_price * quantity) AS total_native,
+            COUNT(*) AS count
+     FROM purchases
+     WHERE created_at BETWEEN ? AND ? AND (pos_id IS NULL OR pos_id = ?)
+     GROUP BY code ORDER BY code`,
+    [baseCurrency, fromUtc, toUtc, shift.pos_id]
+  )).map(r => ({
+    code: String(r.code ?? ''),
+    total_base: r2(Number(r.total_base ?? 0)),
+    total_native: r2(Number(r.total_native ?? 0)),
+    count: Number(r.count ?? 0),
+  }));
 
   // ── Movimientos de caja (saldo inicial, ajustes, aportes de capital) ──
   const registerMovements = await query<Record<string, unknown>>(
@@ -148,19 +218,56 @@ export const GET = handle(async (_req: Request, ctx) => {
 
   // ── Productos vendidos durante el turno (agrupados) ──
   // Solo ventas completadas: las de crédito no aportaron dinero aún
-  const soldProducts = await query<Record<string, unknown>>(
+  // Agrupado por producto Y moneda de la línea: así cada producto conserva sus
+  // cantidades e importes nativos por moneda. El total en base se calcula con
+  // la tasa congelada de la línea (1 moneda = X base).
+  const soldProductRows = await query<Record<string, unknown>>(
     `SELECT p.id, p.name AS product_name, p.unit,
+            COALESCE(NULLIF(si.currency_code,''), ?) AS line_currency,
             SUM(si.quantity) AS quantity,
-            SUM(si.quantity * si.unit_price) AS total_sold,
+            SUM(si.quantity * si.unit_price) AS total_native,
+            SUM(CASE WHEN si.currency_code IS NOT NULL AND si.currency_code <> ''
+                     THEN si.quantity * si.unit_price * COALESCE(si.exchange_rate, 1)
+                     ELSE si.quantity * si.unit_price END) AS total_base,
             SUM(si.quantity * si.cost) AS total_cost
      FROM sale_items si
      JOIN sales s ON s.id = si.sale_id
      JOIN products p ON p.id = si.product_id
      WHERE s.status = 'completed' AND s.date BETWEEN ? AND ? AND s.pos_id = ?
-     GROUP BY p.id, p.name, p.unit
-     ORDER BY total_sold DESC`,
-    [fromLocal, toLocal, shift.pos_id]
+     GROUP BY p.id, p.name, p.unit, line_currency
+     ORDER BY total_base DESC`,
+    [baseCurrency, fromLocal, toLocal, shift.pos_id]
   );
+  interface SoldProductRow {
+    id: string; product_name: string; unit: unknown; quantity: number;
+    total_sold: number; total_base: number; total_cost: number;
+    currency_breakdown: Record<string, { quantity: number; total: number }>;
+  }
+  const soldProductsMap = new Map<string, SoldProductRow>();
+  for (const r of soldProductRows) {
+    const id = String(r.id);
+    const code = String(r.line_currency ?? baseCurrency ?? '');
+    const entry = soldProductsMap.get(id) ?? {
+      id,
+      product_name: String(r.product_name ?? ''),
+      unit: r.unit ?? null,
+      quantity: 0,
+      total_sold: 0,
+      total_base: 0,
+      total_cost: 0,
+      currency_breakdown: {},
+    };
+    entry.quantity = r2(entry.quantity + Number(r.quantity ?? 0));
+    entry.total_sold = r2(entry.total_sold + Number(r.total_native ?? 0));
+    entry.total_base = r2(entry.total_base + Number(r.total_base ?? 0));
+    entry.total_cost = r2(entry.total_cost + Number(r.total_cost ?? 0));
+    entry.currency_breakdown[code] = {
+      quantity: r2(Number(r.quantity ?? 0)),
+      total: r2(Number(r.total_native ?? 0)),
+    };
+    soldProductsMap.set(id, entry);
+  }
+  const soldProducts = [...soldProductsMap.values()].sort((a, b) => b.total_base - a.total_base);
 
   // ── Desglose de ventas por método de pago (misma definición que el
   // registro de auditoría del cierre: ventas no canceladas de la caja) ──
@@ -195,8 +302,10 @@ export const GET = handle(async (_req: Request, ctx) => {
   const totalSalesCash = completedSales.reduce((acc, s) => acc + Number(s.amount_cash ?? 0), 0);
   const totalSalesTransfer = completedSales.reduce((acc, s) => acc + Number(s.amount_transfer ?? 0), 0);
   const totalSales = completedSales.reduce((acc, s) => acc + Number(s.total ?? 0), 0);
-  const totalCustomerPayments = customerPayments.reduce((acc, cp) => acc + Number(cp.amount ?? 0), 0);
-  const totalExpenses = expenses.reduce((acc, e) => acc + Number(e.amount ?? 0), 0);
+  // Los abonos pueden venir en monedas distintas: el total se suma en base
+  // con la tasa congelada de cada abono.
+  const totalCustomerPayments = customerPayments.reduce((acc, cp) => acc + Number(cp.amount_base ?? 0), 0);
+  const totalExpenses = expenses.reduce((acc, e) => acc + Number(e.amount_base ?? 0), 0);
   // Las compras se almacenan como negativas en cash_register; Math.abs las
   // convierte en egresos positivos (misma convención que la API de contabilidad).
   const totalPurchases = Math.abs(purchases.reduce((acc, p) => acc + Number(p.cash_amount ?? 0) + Number(p.transfer_amount ?? 0), 0));
@@ -269,6 +378,34 @@ export const GET = handle(async (_req: Request, ctx) => {
     register_movements: registerMovements,
     stock_adjustments: stockAdjustments,
     sold_products: soldProducts,
+    // Desglose NATIVO por moneda de los bloques del turno
+    sold_products_by_currency: (() => {
+      const acc: Record<string, number> = {};
+      for (const p of soldProducts) {
+        for (const [code, v] of Object.entries(p.currency_breakdown)) {
+          acc[code] = r2((acc[code] ?? 0) + Number(v.total ?? 0));
+        }
+      }
+      return acc;
+    })(),
+    customer_payments_by_currency: (() => {
+      const acc: Record<string, number> = {};
+      for (const cp of customerPayments) {
+        const code = String(cp.currency_code ?? baseCurrency ?? '');
+        acc[code] = r2((acc[code] ?? 0) + Number(cp.amount_native ?? 0));
+      }
+      return acc;
+    })(),
+    expenses_by_currency: (() => {
+      const acc: Record<string, number> = {};
+      for (const e of expenses) {
+        for (const part of e.currency_breakdown) {
+          acc[part.code] = r2((acc[part.code] ?? 0) + Number(part.amount ?? 0));
+        }
+      }
+      return acc;
+    })(),
+    purchases_by_currency: purchasesByCurrency,
     payment_breakdown: paymentBreakdown,
     // Moneda base y desglose de ventas completadas por moneda
     base_currency: baseCurrency || null,

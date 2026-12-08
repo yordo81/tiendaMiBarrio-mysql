@@ -10,7 +10,7 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import {
   Store, Settings, Upload, X, CalendarDays, Clock3, Save, Loader2, ShieldAlert,
   Printer, Usb, CheckCircle2, Ruler, Zap, Plus, Star, Pencil, Trash2, Info,
-  CalendarCheck, TabletSmartphone, Coins, RefreshCw,
+  CalendarCheck, TabletSmartphone, Coins, RefreshCw, Power,
 } from 'lucide-react';
 import { pickUsbPrinter, printUsbTest, isWebUsbSupported, type UsbPrinterInfo } from '@/lib/receipt';
 
@@ -67,6 +67,8 @@ export default function ConfiguracionPage() {
   const [creatingCurrency, setCreatingCurrency] = useState(false);
   const [rateEdit, setRateEdit] = useState<{ from: string; to: string; rate: string } | null>(null);
   const [savingRate, setSavingRate] = useState(false);
+  const [deleteCurrencyTarget, setDeleteCurrencyTarget] = useState<CurrencyDto | null>(null);
+  const [deletingCurrency, setDeletingCurrency] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -152,6 +154,24 @@ export default function ConfiguracionPage() {
       loadCurrencies();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Error');
+    }
+  }
+
+  async function handleDeleteCurrency() {
+    if (!deleteCurrencyTarget) return;
+    setDeletingCurrency(true);
+    try {
+      await apiFetch('/api/currencies', {
+        method: 'DELETE',
+        body: JSON.stringify({ code: deleteCurrencyTarget.code }),
+      });
+      toast.success('Moneda eliminada');
+      setDeleteCurrencyTarget(null);
+      loadCurrencies();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Error al eliminar la moneda');
+    } finally {
+      setDeletingCurrency(false);
     }
   }
 
@@ -865,7 +885,7 @@ export default function ConfiguracionPage() {
               <div>
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">Tasas de cambio</h2>
                 <p className="text-xs text-[var(--text-tertiary)] mt-0.5">
-                  Toda tasa se expresa contra el dólar: define cuánto vale 1 USD en cada moneda (1 USD = X). Cada tasa se guarda tal cual la escribes; no se genera ninguna tasa inversa ni se recalcula nada al cambiar la moneda base.
+                  Toda tasa se expresa contra el dólar: define cuánto vale 1 USD en cada moneda (1 USD = X). Cada tasa se guarda tal cual la escribes; no se genera ninguna tasa inversa ni se recalcula nada al cambiar la moneda base. Las monedas desactivadas siguen en la lista y puedes reactivarlas cuando quieras.
                 </p>
               </div>
               <button
@@ -878,15 +898,21 @@ export default function ConfiguracionPage() {
 
             {currenciesLoading ? (
               <div className="flex justify-center py-6"><div className="w-6 h-6 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" /></div>
-            ) : currencies.filter(c => c.active).length === 0 ? (
+            ) : currencies.length === 0 ? (
               <p className="text-center text-[var(--text-tertiary)] py-8 text-sm">No hay monedas configuradas</p>
             ) : (
               <div className="space-y-3">
-                {currencies.filter(c => c.active).map(c => {
+                {currencies.map(c => {
                   const usdRate = c.usd_rate ?? null;
                   const isDollar = c.code === 'USD';
                   return (
-                    <div key={c.code} className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] px-4 py-3">
+                    <div
+                      key={c.code}
+                      className={cn(
+                        'flex flex-wrap items-center gap-3 rounded-xl border bg-[var(--bg-primary)] px-4 py-3 transition-colors',
+                        c.active ? 'border-[var(--border-primary)]' : 'border-dashed border-[var(--border-secondary)] opacity-60'
+                      )}
+                    >
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="text-base font-bold text-[var(--text-primary)]">{c.symbol}</span>
                         <div>
@@ -897,6 +923,9 @@ export default function ConfiguracionPage() {
                           )}
                           {c.currency_type === 'digital' && (
                             <span className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/20">Digital</span>
+                          )}
+                          {!c.active && (
+                            <span className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-tertiary)] border border-[var(--border-secondary)]">Inactiva</span>
                           )}
                         </div>
                       </div>
@@ -954,12 +983,31 @@ export default function ConfiguracionPage() {
                         ))}
                       </div>
                       <button
-                        onClick={() => handleToggleCurrency(c.code, false)}
-                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                        title="Desactivar moneda"
+                        onClick={() => handleToggleCurrency(c.code, !c.active)}
+                        disabled={c.is_base}
+                        className={cn(
+                          'p-1.5 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
+                          c.active
+                            ? 'text-[var(--text-tertiary)] hover:text-red-400 hover:bg-red-500/10'
+                            : 'text-green-400 hover:bg-green-500/10'
+                        )}
+                        title={
+                          c.is_base
+                            ? 'La moneda base no se puede desactivar'
+                            : c.active ? 'Desactivar moneda' : 'Activar moneda'
+                        }
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Power className="w-4 h-4" />
                       </button>
+                      {!c.is_base && (
+                        <button
+                          onClick={() => setDeleteCurrencyTarget(c)}
+                          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                          title="Eliminar moneda"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   );
                 })}
@@ -1131,6 +1179,22 @@ export default function ConfiguracionPage() {
         }
         confirmLabel="Eliminar"
         loading={deleting}
+      />
+
+      {/* ── Confirmación: eliminar moneda ── */}
+      <ConfirmDialog
+        open={!!deleteCurrencyTarget}
+        onClose={() => setDeleteCurrencyTarget(null)}
+        onConfirm={handleDeleteCurrency}
+        title="Eliminar moneda"
+        message={
+          `¿Eliminar "${String(deleteCurrencyTarget?.name ?? '')} (${String(deleteCurrencyTarget?.code ?? '')})"? ` +
+          'La moneda y su tasa de cambio se borran definitivamente y no se podrán recuperar. ' +
+          'No se podrá eliminar si tiene ventas, compras, gastos, pagos, productos o turnos asociados; ' +
+          'en ese caso desactívala para dejar de usarla sin perder el histórico.'
+        }
+        confirmLabel="Eliminar"
+        loading={deletingCurrency}
       />
     </div>
   );

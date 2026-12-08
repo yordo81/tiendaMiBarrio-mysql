@@ -74,6 +74,42 @@ export default function ReportesPage() {
   const dateFrom = isCustomRange && customFrom ? customFrom : undefined;
   const dateTo = isCustomRange && customTo ? customTo : undefined;
 
+  // ── Moneda base y formato monetario de las exportaciones ──────────
+  // Los PDF/CSV no deben imprimir un "$" genérico: cada importe se muestra
+  // en la moneda en la que está expresado. Los montos nativos llevan el
+  // símbolo de su moneda y los convertidos (que la API entrega en base)
+  // llevan el código de la moneda base del negocio.
+  const baseCurrency = currencies.find(c => Number(c.is_base) === 1);
+  const baseCode = String(baseCurrency?.code ?? '');
+  const baseSymbol = String(baseCurrency?.symbol ?? '');
+  const currencyOf = (code?: string | null) => {
+    const wanted = String(code ?? baseCode ?? '').trim().toUpperCase();
+    const found = currencies.find(c => String(c.code ?? '').toUpperCase() === wanted);
+    return { code: wanted, symbol: String(found?.symbol ?? '') };
+  };
+  /** Monto en la moneda nativa indicada (símbolo del catálogo o su código). */
+  const moneyNative = (amount: number, code?: string | null) => {
+    const cur = currencyOf(code);
+    return formatMoney(amount, cur.symbol, cur.code);
+  };
+  /** Monto ya convertido a la moneda base del negocio. */
+  const moneyBase = (amount: number) => formatMoney(amount, baseSymbol, baseCode);
+  /**
+   * Desglose por moneda de una fila, en sus valores NATIVOS:
+   * "USD 120.00 · CUP 5,000.00". Acepta `{code: monto}` y `{code: {amount|total}}`.
+   */
+  const breakdownText = (breakdown: unknown): string => {
+    if (!breakdown || typeof breakdown !== 'object') return '—';
+    const parts: string[] = [];
+    for (const [code, value] of Object.entries(breakdown as Record<string, unknown>)) {
+      const obj = (value ?? {}) as { amount?: unknown; total?: unknown };
+      const amount = typeof value === 'number' ? value : Number(obj.amount ?? obj.total ?? 0);
+      if (!Number.isFinite(amount) || amount === 0) continue;
+      parts.push(moneyNative(amount, code));
+    }
+    return parts.length > 0 ? parts.join(' · ') : '—';
+  };
+
   const loadSales = useCallback(async () => {
     setLoading(true);
     const locQ = locationFilter ? `&location_id=${locationFilter}` : '';
@@ -275,15 +311,24 @@ export default function ReportesPage() {
       ? String(locations.find(l => String(l.id) === locationFilter)?.name ?? '—')
       : null;
 
-    // Totales agrupando por pago (una venta puede tener varias líneas);
-    // el total transferido se suma convertido a la moneda base.
+    // Totales NATIVOS por moneda: cada pago y cada línea de producto se suman
+    // en la moneda en la que realmente se registraron (no todo a la base).
+    // Una venta puede tener varias líneas: el pago se cuenta una sola vez.
     const seen = new Set<string>();
-    let totalTransfer = 0;
-    let totalSubtotal = 0;
+    const transferByCur = new Map<string, number>();
+    const subtotalByCur = new Map<string, number>();
+    let totalTransferBase = 0;
+    const addTo = (map: Map<string, number>, code: string, value: number) =>
+      map.set(code, (map.get(code) ?? 0) + value);
     transfers.forEach(r => {
-      totalSubtotal += Number(r.subtotal ?? 0);
+      const code = String(r.currency_code ?? baseCode ?? '').toUpperCase();
+      addTo(subtotalByCur, code, Number(r.subtotal ?? 0));
       const pid = String(r.payment_id ?? '');
-      if (pid && !seen.has(pid)) { seen.add(pid); totalTransfer += Number(r.amount_transfer_base ?? r.amount_transfer ?? 0); }
+      if (pid && !seen.has(pid)) {
+        seen.add(pid);
+        addTo(transferByCur, code, Number(r.amount_transfer ?? 0));
+        totalTransferBase += Number(r.amount_transfer_base ?? r.amount_transfer ?? 0);
+      }
     });
 
     // Encabezado
@@ -301,10 +346,13 @@ export default function ReportesPage() {
       startY: 33,
       head: [['Concepto', 'Valor']],
       body: [
-        ['Total transferido', formatCurrency(totalTransfer)],
         ['Ventas por transferencia', String(seen.size)],
-        ['Total productos', formatCurrency(totalSubtotal)],
         ['Líneas', String(transfers.length)],
+        ...[...transferByCur.entries()].map(([code, v]) => [`Total transferido · ${code}`, moneyNative(v, code)]),
+        ...[...subtotalByCur.entries()].map(([code, v]) => [`Total productos · ${code}`, moneyNative(v, code)]),
+        ...(transferByCur.size > 1
+          ? [[`Equivalente total (${baseCode || 'moneda base'})`, moneyBase(totalTransferBase)]]
+          : []),
       ],
       theme: 'grid',
       headStyles: { fillColor: [38, 101, 245], fontSize: 9 },
@@ -319,13 +367,14 @@ export default function ReportesPage() {
     doc.setFont('helvetica', 'normal');
     autoTable(doc, {
       startY: y + 2,
-      head: [['Fecha', 'Producto', 'Precio venta', 'Cant.', 'Subtotal', 'Moneda', 'Teléfono', 'Ref. bancaria']],
+      head: [['Fecha', 'Producto', 'Precio venta', 'Cant.', 'Subtotal', 'Moneda producto', 'Moneda pago', 'Teléfono', 'Ref. bancaria']],
       body: transfers.map(t => [
         String(t.date ?? '').slice(0, 16).replace('T', ' '),
         String(t.product_name ?? '—'),
-        formatCurrency(Number(t.unit_price ?? 0)),
+        moneyNative(Number(t.unit_price ?? 0), String(t.item_currency_code ?? t.currency_code ?? baseCode)),
         formatNumber(Number(t.quantity ?? 0), 2),
-        formatCurrency(Number(t.subtotal ?? 0)),
+        moneyNative(Number(t.subtotal ?? 0), String(t.item_currency_code ?? t.currency_code ?? baseCode)),
+        String(t.item_currency_code ?? t.currency_code ?? '—'),
         String(t.currency_code ?? '—'),
         String(t.phone ?? '—'),
         String(t.bank_ref ?? '—'),
@@ -528,8 +577,8 @@ export default function ReportesPage() {
               const head = [[
                 'Fecha',
                 'Nº ventas',
-                ...columns.map(code => `${curLabel(code)} (${typeOf(code) === 'digital' ? 'Digital' : 'Efectivo'})`),
-                `Total (${baseName})`,
+                ...columns.map(code => `${curInfo(code).symbol ? `${curInfo(code).symbol} ` : ''}${code} (${typeOf(code) === 'digital' ? 'Digital' : 'Efectivo'})`),
+                `Total (${baseCode || baseName})`,
               ]];
               const body = salesData.map(row => {
                 const breakdown = (row as R).currency_breakdown as Record<string, number> | undefined;
@@ -537,14 +586,14 @@ export default function ReportesPage() {
                   String(row.date),
                   String(Number((row as R).count ?? 0)),
                   ...columns.map(code => formatNumber(Number(breakdown?.[code] ?? 0), 2)),
-                  formatCurrency(Number((row as R).total ?? 0)),
+                  moneyBase(Number((row as R).total ?? 0)),
                 ];
               });
               const foot = [[
                 'Total',
                 String(totalCount),
                 ...columns.map(code => formatNumber(sumBy(code), 2)),
-                formatCurrency(baseTotal),
+                moneyBase(baseTotal),
               ]];
 
               doc.setFontSize(14);
@@ -670,7 +719,7 @@ export default function ReportesPage() {
 
           {/* ── Modo por turnos: ventas agrupadas por TURNO de caja ──
               Una fila por turno, ordenado por fecha de inicio (abertura). */}
-          {isShiftsMode && <ShiftsTable days={days} dateFrom={dateFrom} dateTo={dateTo} locationFilter={locationFilter} locations={locations} />}
+          {isShiftsMode && <ShiftsTable days={days} dateFrom={dateFrom} dateTo={dateTo} locationFilter={locationFilter} locations={locations} baseCode={baseCode} baseSymbol={baseSymbol} />}
         </div>
       )}
 
@@ -691,6 +740,7 @@ export default function ReportesPage() {
               'Ventas': Number(r.sales_count??0),
               'Importe (base)': Number(r.total_base??0),
               'Ganancia (base)': Number(r.profit_base??0),
+              'Desglose por moneda': breakdownText(r.currency_breakdown),
             }));
 
             async function exportExcel() {
@@ -712,17 +762,18 @@ export default function ReportesPage() {
               doc.setTextColor(0);
               autoTable(doc, {
                 startY: 34,
-                head: [['#','Producto','Categoría','Cant.','Ventas','Importe','Ganancia']],
+                head: [['#','Producto','Categoría','Cant.','Ventas',`Importe (${baseCode || 'base'})`,`Ganancia (${baseCode || 'base'})`,'Por moneda (nativo)']],
                 body: topProducts.map((r,i)=>[
                   String(i+1),
                   String(r.product_name??'—'),
                   String(r.category_name??'—'),
                   formatNumber(Number(r.quantity??0),2),
                   String(Number(r.sales_count??0)),
-                  formatCurrency(Number(r.total_base??0)),
-                  formatCurrency(Number(r.profit_base??0)),
+                  moneyBase(Number(r.total_base??0)),
+                  moneyBase(Number(r.profit_base??0)),
+                  breakdownText(r.currency_breakdown),
                 ]),
-                foot: [['','Total','','',String(topProducts.length),formatCurrency(totalBase),formatCurrency(totalProfit)]],
+                foot: [['','Total','','',String(topProducts.length),moneyBase(totalBase),moneyBase(totalProfit)]],
                 showFoot: 'lastPage',
                 theme: 'striped',
                 styles: { fontSize: 8 },
@@ -753,7 +804,7 @@ export default function ReportesPage() {
                   {topProducts.length===0?<p className="text-center text-[var(--text-tertiary)] py-8 text-sm">Sin ventas en este período</p>:(
                     <div className="overflow-x-auto">
                       <table className="w-full text-sm">
-                        <thead><tr className="border-b border-[var(--border-primary)]">{['#','Producto','Categoría','Cant. vendida','Ventas','Importe (base)','Ganancia (base)'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', h==='#'||h==='Producto'||h==='Categoría'?'text-left':'text-right')}>{h}</th>)}</tr></thead>
+                        <thead><tr className="border-b border-[var(--border-primary)]">{['#','Producto','Categoría','Cant. vendida','Ventas','Importe (base)','Ganancia (base)','Desglose por moneda'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', h==='#'||h==='Producto'||h==='Categoría'?'text-left':'text-right')}>{h}</th>)}</tr></thead>
                         <tbody>{topProducts.map((r,i)=>{
                           const qty = Number(r.quantity??0);
                           const maxQty = Math.max(...topProducts.map(x=>Number(x.quantity??0)),1);
@@ -766,6 +817,7 @@ export default function ReportesPage() {
                               <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{String(r.sales_count??0)}</td>
                               <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{formatCurrency(Number(r.total_base??0))}</td>
                               <td className={cn('px-3 py-2.5 text-right font-medium',Number(r.profit_base??0)>=0?'text-green-400':'text-red-400')}>{formatCurrency(Number(r.profit_base??0))}</td>
+                              <td className="px-3 py-2.5 text-right text-xs text-[var(--text-secondary)] whitespace-nowrap">{breakdownText(r.currency_breakdown)}</td>
                             </tr>
                           );
                         })}</tbody>
@@ -794,6 +846,7 @@ export default function ReportesPage() {
               'Cantidad total': Number(r.quantity??0),
               'Ventas': Number(r.sales_count??0),
               'Importe (base)': Number(r.total_base??0),
+              'Desglose por moneda': breakdownText(r.currency_breakdown),
             }));
 
             async function exportExcel() {
@@ -815,16 +868,17 @@ export default function ReportesPage() {
               doc.setTextColor(0);
               autoTable(doc, {
                 startY: 34,
-                head: [['#','Producto','Categoría','Cantidad total','Ventas','Importe (base)']],
+                head: [['#','Producto','Categoría','Cantidad total','Ventas',`Importe (${baseCode || 'base'})`,'Por moneda (nativo)']],
                 body: dayProducts.map((r,i)=>[
                   String(i+1),
                   String(r.product_name??'—'),
                   String(r.category_name??'—'),
                   formatNumber(Number(r.quantity??0),2),
                   String(Number(r.sales_count??0)),
-                  formatCurrency(Number(r.total_base??0)),
+                  moneyBase(Number(r.total_base??0)),
+                  breakdownText(r.currency_breakdown),
                 ]),
-                foot: [['','Total','',formatNumber(totalQty,2),String(dayProducts.length),formatCurrency(totalBase)]],
+                foot: [['','Total','',formatNumber(totalQty,2),String(dayProducts.length),moneyBase(totalBase)]],
                 showFoot: 'lastPage',
                 theme: 'striped',
                 styles: { fontSize: 8 },
@@ -859,7 +913,7 @@ export default function ReportesPage() {
                 {dayProducts.length===0?<p className="text-center text-[var(--text-tertiary)] py-8 text-sm">Sin ventas en este día</p>:(
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
-                      <thead><tr className="border-b border-[var(--border-primary)]">{['#','Producto','Categoría','Cantidad total','Ventas','Importe (base)'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', h==='#'||h==='Producto'||h==='Categoría'?'text-left':'text-right')}>{h}</th>)}</tr></thead>
+                      <thead><tr className="border-b border-[var(--border-primary)]">{['#','Producto','Categoría','Cantidad total','Ventas','Importe (base)','Desglose por moneda'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', h==='#'||h==='Producto'||h==='Categoría'?'text-left':'text-right')}>{h}</th>)}</tr></thead>
                       <tbody>{dayProducts.map((r,i)=>(
                         <tr key={String(r.id)} className="border-b border-[var(--border-primary)] last:border-0 hover:bg-[var(--bg-tertiary)]">
                           <td className="px-3 py-2.5 text-[var(--text-tertiary)] font-medium">{i+1}</td>
@@ -868,6 +922,7 @@ export default function ReportesPage() {
                           <td className="px-3 py-2.5 text-right text-[var(--text-primary)] font-medium">{formatNumber(Number(r.quantity??0),2)}</td>
                           <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{String(r.sales_count??0)}</td>
                           <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{formatCurrency(Number(r.total_base??0))}</td>
+                          <td className="px-3 py-2.5 text-right text-xs text-[var(--text-secondary)] whitespace-nowrap">{breakdownText(r.currency_breakdown)}</td>
                         </tr>
                       ))}</tbody>
                     </table>
@@ -1011,9 +1066,9 @@ export default function ReportesPage() {
                     <tr key={`${String(t.payment_id)}-${i}`} className="border-b border-[var(--border-primary)] last:border-0 hover:bg-[var(--bg-tertiary)]">
                       <td className="px-3 py-2.5 text-[var(--text-secondary)] text-xs whitespace-nowrap">{String(t.date ?? '').slice(0,16).replace('T',' ')}</td>
                       <td className="px-3 py-2.5 text-[var(--text-primary)] font-medium">{String(t.product_name)}</td>
-                      <td className="px-3 py-2.5 text-[var(--text-secondary)] whitespace-nowrap">{formatCurrency(Number(t.unit_price))}</td>
+                      <td className="px-3 py-2.5 text-[var(--text-secondary)] whitespace-nowrap">{moneyNative(Number(t.unit_price), String(t.item_currency_code ?? t.currency_code ?? baseCode))}</td>
                       <td className="px-3 py-2.5 text-[var(--text-secondary)] whitespace-nowrap">{formatNumber(Number(t.quantity),2)}</td>
-                      <td className="px-3 py-2.5 text-[var(--text-secondary)] whitespace-nowrap">{formatCurrency(Number(t.subtotal))}</td>
+                      <td className="px-3 py-2.5 text-[var(--text-secondary)] whitespace-nowrap">{moneyNative(Number(t.subtotal), String(t.item_currency_code ?? t.currency_code ?? baseCode))}</td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <span className="text-xs font-medium px-1.5 py-0.5 rounded bg-brand-500/10 text-brand-400 border border-brand-500/20">{String(t.currency_code ?? '—')}</span>
                         <span className={`ml-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${t.currency_type === 'digital' ? 'bg-purple-500/10 text-purple-400 border-purple-500/20' : 'bg-[var(--bg-muted)] text-[var(--text-tertiary)] border-[var(--border-primary)]'}`}>{t.currency_type === 'digital' ? 'Digital' : 'Efectivo'}</span>
@@ -1207,7 +1262,7 @@ export default function ReportesPage() {
 // Una fila por turno de caja del período, ORDENADO POR LA FECHA DE INICIO
 // del turno (la devuelve la API con ORDER BY opened_at ASC). Muestra la
 // ventana del turno, el vendedor, el arqueo (si cerró) y sus ventas.
-function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { days: number; dateFrom?: string; dateTo?: string; locationFilter: string; locations: R[] }) {
+function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations, baseCode, baseSymbol }: { days: number; dateFrom?: string; dateTo?: string; locationFilter: string; locations: R[]; baseCode: string; baseSymbol: string }) {
   const [shifts, setShifts] = useState<R[]>([]);
   const [loadingShifts, setLoadingShifts] = useState(true);
 
@@ -1225,6 +1280,19 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
 
   const locName = locationFilter ? String(locations.find(l => String(l.id)===locationFilter)?.name ?? '—') : 'Todas las cajas';
   const rangeLabel = dateFrom && dateTo ? `${dateFrom} a ${dateTo}` : days===7?'Últimos 7 días':days===30?'Últimos 30 días':`Últimos ${days} días`;
+
+  // La API entrega los importes del turno convertidos a la moneda base: el PDF
+  // los rotula con el código/símbolo de esa moneda en lugar de un "$" genérico.
+  const moneyBase = (n: number) => formatMoney(n, baseSymbol, baseCode);
+  /** Ventas del turno en cada moneda, en su valor nativo. */
+  const shiftBreakdown = (r: R): string => {
+    const bd = (r.currency_breakdown ?? {}) as Record<string, unknown>;
+    const parts = Object.entries(bd)
+      .map(([code, v]) => [code, Number(v ?? 0)] as const)
+      .filter(([, amount]) => Number.isFinite(amount) && amount !== 0)
+      .map(([code, amount]) => formatMoney(amount, undefined, code));
+    return parts.length > 0 ? parts.join(' · ') : '—';
+  };
 
   const totalSales = shifts.reduce((a,r)=>a+Number(r.total??0),0);
   const totalCount = shifts.reduce((a,r)=>a+Number(r.count??0),0);
@@ -1246,6 +1314,7 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
       'Estado': r.closed_at ? 'Cerrado' : 'Abierto',
       'Fondo inicial': Number(r.opening_cash??0),
       'Ventas': Number(r.total??0),
+      'Ventas por moneda': shiftBreakdown(r),
       'Nº ventas': Number(r.count??0),
       'Abonos': Number(r.customer_payments??0),
       'Gastos': Number(r.expenses??0),
@@ -1269,22 +1338,23 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
     doc.setTextColor(0);
     autoTable(doc, {
       startY: 34,
-      head: [['Inicio','Cierre','Caja','Vendedor','Estado','Ventas','Nº','Abonos','Gastos','Esperado','Contado','Dif.']],
+      head: [[`Inicio`,`Cierre`,`Caja`,`Vendedor`,`Estado`,`Ventas (${baseCode || 'base'})`,'Ventas por moneda','Nº',`Abonos (${baseCode || 'base'})`,`Gastos (${baseCode || 'base'})`,`Esperado (${baseCode || 'base'})`,`Contado (${baseCode || 'base'})`,'Dif.']],
       body: shifts.map(r=>[
         fmtTs(r.opened_at_local),
         r.closed_at ? fmtTs(r.closed_at_local) : '—',
         String(r.pos_name??'—'),
         String(r.user_name??'—'),
         r.closed_at ? 'Cerrado' : 'Abierto',
-        formatCurrency(Number(r.total??0)),
+        moneyBase(Number(r.total??0)),
+        shiftBreakdown(r),
         String(Number(r.count??0)),
-        formatCurrency(Number(r.customer_payments??0)),
-        formatCurrency(Number(r.expenses??0)),
-        r.expected_cash!=null?formatCurrency(Number(r.expected_cash)):'—',
-        r.closing_cash!=null?formatCurrency(Number(r.closing_cash)):'—',
-        r.difference!=null?formatCurrency(Number(r.difference)):'—',
+        moneyBase(Number(r.customer_payments??0)),
+        moneyBase(Number(r.expenses??0)),
+        r.expected_cash!=null?moneyBase(Number(r.expected_cash)):'—',
+        r.closing_cash!=null?moneyBase(Number(r.closing_cash)):'—',
+        r.difference!=null?moneyBase(Number(r.difference)):'—',
       ]),
-      foot: [['Total','','','',String(shifts.length),formatCurrency(totalSales),String(totalCount),'','','','',formatCurrency(totalDiff)]],
+      foot: [['Total','','','',String(shifts.length),moneyBase(totalSales),'',String(totalCount),'','','','',moneyBase(totalDiff)]],
       showFoot: 'lastPage',
       theme: 'striped',
       styles: { fontSize: 7 },
@@ -1332,7 +1402,7 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
-            <thead><tr className="border-b border-[var(--border-primary)]">{['Inicio del turno','Cierre','Caja','Vendedor','Estado','Ventas','Nº','Esperado','Contado','Dif.'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', ['Inicio del turno','Cierre','Caja','Vendedor','Estado'].includes(h)?'text-left':'text-right')}>{h}</th>)}</tr></thead>
+            <thead><tr className="border-b border-[var(--border-primary)]">{['Inicio del turno','Cierre','Caja','Vendedor','Estado','Ventas','Ventas por moneda','Nº','Esperado','Contado','Dif.'].map(h=><th key={h} className={cn('px-3 py-2 text-xs font-medium text-[var(--text-tertiary)] uppercase tracking-wide', ['Inicio del turno','Cierre','Caja','Vendedor','Estado'].includes(h)?'text-left':'text-right')}>{h}</th>)}</tr></thead>
             <tbody>{shifts.map(r=>{
               const diff = r.difference!=null?Number(r.difference):null;
               return (
@@ -1347,6 +1417,7 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
                       : <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-500/10 text-green-400 border border-green-500/20"><span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse"/>Abierto</span>}
                   </td>
                   <td className="px-3 py-2.5 text-right text-brand-400 font-medium">{formatCurrency(Number(r.total??0))}</td>
+                  <td className="px-3 py-2.5 text-right text-xs text-[var(--text-secondary)] whitespace-nowrap">{shiftBreakdown(r)}</td>
                   <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{String(r.count??0)}</td>
                   <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{r.expected_cash!=null?formatCurrency(Number(r.expected_cash)):'—'}</td>
                   <td className="px-3 py-2.5 text-right text-[var(--text-secondary)]">{r.closing_cash!=null?formatCurrency(Number(r.closing_cash)):'—'}</td>
@@ -1361,6 +1432,7 @@ function ShiftsTable({ days, dateFrom, dateTo, locationFilter, locations }: { da
                 <td className="px-3 py-2.5 text-[var(--text-primary)]">Total ({shifts.length} turnos)</td>
                 <td colSpan={4}/>
                 <td className="px-3 py-2.5 text-right text-brand-400">{formatCurrency(totalSales)}</td>
+                <td/>
                 <td className="px-3 py-2.5 text-right text-[var(--text-primary)]">{totalCount}</td>
                 <td colSpan={2}/>
                 <td className={cn('px-3 py-2.5 text-right',totalDiff<0?'text-red-400':totalDiff>0?'text-yellow-400':'text-green-400')}>{totalDiff>0?'+':''}{formatCurrency(totalDiff)}</td>

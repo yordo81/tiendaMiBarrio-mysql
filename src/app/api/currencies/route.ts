@@ -210,6 +210,16 @@ export const PUT = handle(async (req: Request) => {
 
     await execute('UPDATE currencies SET active = ? WHERE code = ?', [body.active ? 1 : 0, code]);
 
+    await logAudit({
+      user_id: user.id,
+      user_name: user.name,
+      action: 'update',
+      entity_type: 'currency',
+      entity_id: code,
+      entity_name: `${code}: ${body.active ? 'activada' : 'desactivada'}`,
+      details: { code, active: Boolean(body.active) },
+    });
+
     return ok({ ok: true });
   }
 
@@ -266,7 +276,50 @@ export const DELETE = handle(async (req: Request) => {
   if (!currency) return err('Moneda no encontrada');
   if (currency.is_base) return err('No se puede eliminar la moneda base');
 
-  await execute('UPDATE currencies SET active = 0 WHERE code = ?', [currencyCode]);
+  // Bloqueo: no se elimina una moneda que ya tiene movimientos o precios
+  // asociados. Esos registros guardan el código como texto (sin FK), así que
+  // borrarla los dejaría apuntando a una moneda inexistente. En ese caso hay
+  // que desactivarla, que la conserva para el histórico.
+  const usos: string[] = [];
+  const checks: { label: string; sql: string }[] = [
+    { label: 'ventas', sql: 'SELECT COUNT(*) AS n FROM sales WHERE currency_code = ?' },
+    { label: 'líneas de venta', sql: 'SELECT COUNT(*) AS n FROM sale_items WHERE currency_code = ?' },
+    { label: 'pagos', sql: 'SELECT COUNT(*) AS n FROM payments WHERE currency_code = ?' },
+    { label: 'abonos de clientes', sql: 'SELECT COUNT(*) AS n FROM customer_payments WHERE currency_code = ?' },
+    { label: 'gastos', sql: 'SELECT COUNT(*) AS n FROM expenses WHERE currency_code = ?' },
+    { label: 'compras', sql: 'SELECT COUNT(*) AS n FROM purchases WHERE currency_code = ?' },
+    { label: 'productos', sql: 'SELECT COUNT(*) AS n FROM products WHERE sale_currency = ? OR cost_currency = ?' },
+  ];
+  for (const c of checks) {
+    const row = await queryOne<{ n: number }>(c.sql, c.label === 'productos' ? [currencyCode, currencyCode] : [currencyCode]);
+    const n = Number(row?.n ?? 0);
+    if (n > 0) usos.push(`${n} en ${c.label}`);
+  }
+
+  // Turnos cerrados: el desglose de efectivo contado por moneda vive en un JSON.
+  try {
+    const row = await queryOne<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM shifts
+        WHERE closing_cash_by_currency IS NOT NULL
+          AND JSON_SEARCH(closing_cash_by_currency, 'one', ?, NULL, '$[*].code') IS NOT NULL`,
+      [currencyCode]
+    );
+    const n = Number(row?.n ?? 0);
+    if (n > 0) usos.push(`${n} en cierres de turno`);
+  } catch {
+    // Si el motor no soporta JSON_SEARCH se ignora esta comprobación.
+  }
+
+  if (usos.length > 0) {
+    return err(
+      `No se puede eliminar "${currencyCode}": tiene movimientos o precios asociados (${usos.join(', ')}). ` +
+      'Desactívala para dejar de usarla sin perder el histórico.'
+    );
+  }
+
+  // Eliminación real de la fila. Las tasas de cambio de la moneda se
+  // eliminan en cascada por la FK de `currency_rates` (ON DELETE CASCADE).
+  await execute('DELETE FROM currencies WHERE code = ?', [currencyCode]);
 
   await logAudit({
     user_id: user.id,

@@ -60,6 +60,17 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
     const shift = report.shift as R;
     const totals = report.totals as R;
 
+    // La API entrega los totales del turno convertidos a la moneda base y las
+    // ventas con su moneda original. Cada monto se rotula con la moneda en la
+    // que está expresado: los nativos con su símbolo y los convertidos con la
+    // moneda base, en lugar de un "$" genérico para todo.
+    const baseCode = String(report.base_currency ?? '');
+    const baseLabel = baseCode || 'moneda base';
+    const moneyBase = (n: number) => formatMoney(n, undefined, baseCode);
+    const moneyNative = (n: number, code?: string | null, symbol?: string | null) =>
+      formatMoney(n, symbol ? String(symbol) : undefined, code ? String(code) : baseCode);
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+
     // Encabezado
     doc.setFontSize(14);
     doc.setFont('helvetica', 'bold');
@@ -81,17 +92,17 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
     // Resumen de arqueo
     autoTable(doc, {
       startY: y,
-      head: [['Concepto', 'Monto']],
+      head: [['Concepto', `Monto (${baseLabel})`]],
       body: [
-        ['Fondo inicial', formatCurrency(Number(shift.opening_cash ?? 0))],
-        ['Efectivo contado', shift.closing_cash != null ? formatCurrency(Number(shift.closing_cash)) : '—'],
-        ['Efectivo esperado', shift.expected_cash != null ? formatCurrency(Number(shift.expected_cash)) : '—'],
-        ['Diferencia', shift.difference != null ? formatCurrency(Number(shift.difference)) : '—'],
-        ['Total ingresos del turno', formatCurrency(Number(totals.total_income ?? 0))],
-        ['Total egresos del turno', formatCurrency(Number(totals.total_outcome ?? 0))],
-        ['Neto del turno', formatCurrency(Number(totals.net ?? 0))],
-        ['Costo de lo vendido', formatCurrency(Number(totals.total_cogs ?? 0))],
-        ['Ganancia del turno', formatCurrency(Number(totals.total_profit ?? 0))],
+        ['Fondo inicial', moneyBase(Number(shift.opening_cash ?? 0))],
+        ['Efectivo contado', shift.closing_cash != null ? moneyBase(Number(shift.closing_cash)) : '—'],
+        ['Efectivo esperado', shift.expected_cash != null ? moneyBase(Number(shift.expected_cash)) : '—'],
+        ['Diferencia', shift.difference != null ? moneyBase(Number(shift.difference)) : '—'],
+        ['Total ingresos del turno', moneyBase(Number(totals.total_income ?? 0))],
+        ['Total egresos del turno', moneyBase(Number(totals.total_outcome ?? 0))],
+        ['Neto del turno', moneyBase(Number(totals.net ?? 0))],
+        ['Costo de lo vendido', moneyBase(Number(totals.total_cogs ?? 0))],
+        ['Ganancia del turno', moneyBase(Number(totals.total_profit ?? 0))],
       ],
       theme: 'grid',
       headStyles: { fillColor: [38, 101, 245], fontSize: 9 },
@@ -150,27 +161,65 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       }
     }
 
-    // Desglose de ventas por método de pago
-    const payBreakdown = (report.payment_breakdown ?? {}) as R;
-    const payEntries = payBreakdown && typeof payBreakdown === 'object' ? Object.entries(payBreakdown) : [];
-    if (payEntries.length > 0) {
+    // Ventas cobradas en cada moneda, en su valor NATIVO (lo realmente cobrado)
+    const salesByCur = (report.sales_by_currency ?? {}) as Record<string, { count?: number; total?: number }>;
+    const byCurEntries = Object.entries(salesByCur);
+    if (byCurEntries.length > 0) {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(11);
-      doc.text('Ventas por método de pago', 14, y);
+      doc.text('Ventas por moneda (valor nativo)', 14, y);
+      doc.setFont('helvetica', 'normal');
+      autoTable(doc, {
+        startY: y + 2,
+        head: [['Moneda', 'Tickets', 'Total en su moneda']],
+        body: byCurEntries.map(([code, v]) => [
+          code,
+          String(Number(v?.count ?? 0)),
+          moneyNative(Number(v?.total ?? 0), code),
+        ]),
+        theme: 'grid',
+        headStyles: { fillColor: [37, 99, 235], fontSize: 8 },
+        bodyStyles: { fontSize: 8 },
+      });
+      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+    }
+
+    // Desglose de ventas por método de pago. Las ventas cobradas en otra moneda
+    // se convierten con la tasa congelada de cada venta (1 moneda = X base) para
+    // no sumar monedas distintas en la misma columna.
+    const saleRowsForPay = (report.sales ?? []) as R[];
+    const toBase = (amount: number, rate: unknown, code: unknown) => {
+      const cur = String(code ?? '').toUpperCase();
+      const isForeign = cur !== '' && (!baseCode || cur !== baseCode.toUpperCase());
+      const r = Number(rate ?? 1);
+      return isForeign && Number.isFinite(r) && r > 0 ? round2(amount * r) : amount;
+    };
+    const payMap = new Map<string, { count: number; total: number; cash: number; transfer: number }>();
+    for (const s of saleRowsForPay) {
+      if (String(s.status ?? '') === 'cancelled') continue;
+      const method = String(s.method ?? 'unknown');
+      const b = payMap.get(method) ?? { count: 0, total: 0, cash: 0, transfer: 0 };
+      b.count += 1;
+      b.total = round2(b.total + toBase(Number(s.total ?? 0), s.exchange_rate, s.currency_code));
+      b.cash = round2(b.cash + toBase(Number(s.amount_cash ?? 0), s.exchange_rate, s.currency_code));
+      b.transfer = round2(b.transfer + toBase(Number(s.amount_transfer ?? 0), s.exchange_rate, s.currency_code));
+      payMap.set(method, b);
+    }
+    if (payMap.size > 0) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.text(`Ventas por método de pago (en ${baseLabel})`, 14, y);
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
         head: [['Método', 'Tickets', 'Total', 'Efectivo', 'Transferencia']],
-        body: payEntries.map(([m, v]) => {
-          const val = v as R;
-          return [
-            PAYMENT_METHOD_LABELS[m] ?? m,
-            String(Number(val.count ?? 0)),
-            formatCurrency(Number(val.total ?? 0)),
-            formatCurrency(Number(val.cash ?? 0)),
-            formatCurrency(Number(val.transfer ?? 0)),
-          ];
-        }),
+        body: [...payMap.entries()].map(([m, val]) => [
+          PAYMENT_METHOD_LABELS[m] ?? m,
+          String(val.count),
+          moneyBase(val.total),
+          moneyBase(val.cash),
+          moneyBase(val.transfer),
+        ]),
         theme: 'grid',
         headStyles: { fillColor: [38, 101, 245], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
@@ -187,13 +236,17 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
-        head: [['Fecha', 'Cliente', 'Método', 'Total']],
-        body: sales.map(s => [
-          formatDateTime(String(s.date ?? '')),
-          String(s.customer_name ?? '—'),
-          String(s.method ?? '—'),
-          formatCurrency(Number(s.total ?? 0)),
-        ]),
+        head: [['Fecha', 'Cliente', 'Método', 'Moneda', 'Total (en su moneda)']],
+        body: sales.map(s => {
+          const code = s.currency_code ? String(s.currency_code) : baseCode;
+          return [
+            formatDateTime(String(s.date ?? '')),
+            String(s.customer_name ?? '—'),
+            PAYMENT_METHOD_LABELS[String(s.method ?? '')] ?? String(s.method ?? '—'),
+            code || '—',
+            moneyNative(Number(s.total ?? 0), code, s.currency_symbol ? String(s.currency_symbol) : null),
+          ];
+        }),
         theme: 'striped',
         headStyles: { fillColor: [38, 101, 245], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
@@ -210,13 +263,18 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
-        head: [['Fecha', 'Cliente', 'Método', 'Monto']],
-        body: custPay.map(cp => [
-          formatDateTime(String(cp.date ?? '')),
-          String(cp.customer_name ?? '—'),
-          String(cp.method ?? '—'),
-          formatCurrency(Number(cp.amount ?? 0)),
-        ]),
+        head: [['Fecha', 'Cliente', 'Método', 'Moneda', 'Monto nativo', `En ${baseLabel}`]],
+        body: custPay.map(cp => {
+          const code = String(cp.currency_code ?? baseCode ?? '');
+          return [
+            formatDateTime(String(cp.date ?? '')),
+            String(cp.customer_name ?? '—'),
+            String(cp.method ?? '—'),
+            code || '—',
+            moneyNative(Number(cp.amount_native ?? cp.amount ?? 0), code),
+            moneyBase(Number(cp.amount_base ?? cp.amount ?? 0)),
+          ];
+        }),
         theme: 'striped',
         headStyles: { fillColor: [38, 101, 245], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
@@ -233,14 +291,23 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
-        head: [['Fecha', 'Descripción', 'Categoría', 'Método', 'Monto']],
-        body: expenses.map(e => [
-          formatDateTime(String(e.date ?? '')),
-          String(e.description ?? '—'),
-          String(e.category_name ?? '—'),
-          String(e.payment_method ?? '—'),
-          formatCurrency(Number(e.amount ?? 0)),
-        ]),
+        head: [['Fecha', 'Descripción', 'Categoría', 'Método', 'Moneda', 'Monto nativo', `En ${baseLabel}`]],
+        body: expenses.map(e => {
+          const bd = (e.currency_breakdown ?? []) as { code: string; amount: number }[];
+          const isMixed = Array.isArray(bd) && bd.length > 1;
+          const code = String(e.currency_code ?? baseCode ?? '');
+          return [
+            formatDateTime(String(e.date ?? '')),
+            String(e.description ?? '—'),
+            String(e.category_name ?? '—'),
+            String(e.payment_method ?? '—'),
+            isMixed ? bd.map(p => p.code).join(' + ') : (code || '—'),
+            isMixed
+              ? bd.map(p => moneyNative(Number(p.amount ?? 0), p.code)).join(' · ')
+              : moneyNative(Number(e.amount_native ?? e.amount ?? 0), code),
+            moneyBase(Number(e.amount_base ?? e.amount ?? 0)),
+          ];
+        }),
         theme: 'striped',
         headStyles: { fillColor: [220, 38, 38], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
@@ -257,17 +324,40 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
-        head: [['Fecha', 'Nota', 'Monto']],
+        head: [['Fecha', 'Nota', `Monto (${baseLabel})`]],
         body: purchases.map(p => [
           formatDateTime(String(p.date ?? '')),
           String(p.notes ?? '—'),
-          formatCurrency(Math.abs(Number(p.cash_amount ?? 0) + Number(p.transfer_amount ?? 0))),
+          moneyBase(Math.abs(Number(p.cash_amount ?? 0) + Number(p.transfer_amount ?? 0))),
         ]),
         theme: 'striped',
         headStyles: { fillColor: [220, 38, 38], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
       });
       y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+
+      // Desglose de las compras por moneda de la compra (valor nativo)
+      const purchasesByCur = (report.purchases_by_currency ?? []) as R[];
+      if (purchasesByCur.length > 0) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(11);
+        doc.text('Compras por moneda (valor nativo)', 14, y);
+        doc.setFont('helvetica', 'normal');
+        autoTable(doc, {
+          startY: y + 2,
+          head: [['Moneda', 'Compras', 'Total nativo', `Equivalente en ${baseLabel}`]],
+          body: purchasesByCur.map(p => [
+            String(p.code ?? '—'),
+            String(Number(p.count ?? 0)),
+            moneyNative(Number(p.total_native ?? 0), String(p.code ?? '')),
+            moneyBase(Number(p.total_base ?? 0)),
+          ]),
+          theme: 'grid',
+          headStyles: { fillColor: [220, 38, 38], fontSize: 8 },
+          bodyStyles: { fontSize: 8 },
+        });
+        y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+      }
     }
 
     // Ajustes de inventario
@@ -303,13 +393,21 @@ export default function ShiftReportModal({ open, shiftId, onClose }: ShiftReport
       doc.setFont('helvetica', 'normal');
       autoTable(doc, {
         startY: y + 2,
-        head: [['Producto', 'Cantidad', 'Total vendido', 'Ganancia']],
-        body: products.map(p => [
-          String(p.product_name ?? '—'),
-          `${Number(p.quantity ?? 0)} ${String(p.unit ?? '')}`,
-          formatCurrency(Number(p.total_sold ?? 0)),
-          formatCurrency(Number(p.total_sold ?? 0) - Number(p.total_cost ?? 0)),
-        ]),
+        head: [['Producto', 'Cantidad', `Total vendido (${baseLabel})`, 'Por moneda (nativo)', `Ganancia (${baseLabel})`]],
+        body: products.map(p => {
+          const bd = (p.currency_breakdown ?? {}) as Record<string, { quantity?: number; total?: number }>;
+          const detail = Object.entries(bd)
+            .filter(([, v]) => Number(v?.total ?? 0) !== 0)
+            .map(([code, v]) => moneyNative(Number(v?.total ?? 0), code))
+            .join(' · ') || '—';
+          return [
+            String(p.product_name ?? '—'),
+            `${Number(p.quantity ?? 0)} ${String(p.unit ?? '')}`,
+            moneyBase(Number(p.total_base ?? p.total_sold ?? 0)),
+            detail,
+            moneyBase(Number(p.total_base ?? p.total_sold ?? 0) - Number(p.total_cost ?? 0)),
+          ];
+        }),
         theme: 'striped',
         headStyles: { fillColor: [16, 185, 129], fontSize: 8 },
         bodyStyles: { fontSize: 8 },
