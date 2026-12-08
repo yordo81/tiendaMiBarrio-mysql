@@ -15,8 +15,8 @@
 -- `amount` sigue siendo el monto en MONEDA BASE (monto × tasa al
 -- momento del registro), de modo que todos los reportes, la
 -- contabilidad y las tarjetas del módulo siguen sumando en base sin
-// cambios. El arqueo del turno desglosa la salida de efectivo por
-// moneda con `currency_code` + `currency_amount`.
+-- cambios. El arqueo del turno desglosa la salida de efectivo por
+-- moneda con `currency_code` + `currency_amount`.
 -- ============================================================
 
 -- ── 1) Columnas nuevas (guards idempotentes por si ya existen) ──

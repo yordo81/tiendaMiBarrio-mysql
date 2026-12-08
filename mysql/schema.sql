@@ -514,5 +514,19 @@ INSERT IGNORE INTO currency_rates (id, from_currency, to_currency, rate, updated
   (UUID(), 'EUR', 'MLC', 2.167000,   NOW()),
   (UUID(), 'MLC', 'EUR', 0.461000,   NOW());
 
--- Las cajas (pos) pertenecen a un punto de venta (locations type='store')
-ALTER TABLE pos ADD CONSTRAINT fk_pos_location FOREIGN KEY (location_id) REFERENCES locations(id);
+-- Las cajas (pos) pertenecen a un punto de venta (locations type='store').
+-- MySQL 8 no soporta ADD CONSTRAINT IF NOT EXISTS: se protege vía
+-- information_schema para que el script se pueda re-ejecutar sin error.
+SET @fk_pos_location_exists := (
+  SELECT COUNT(*) FROM information_schema.table_constraints
+  WHERE constraint_schema = DATABASE()
+    AND table_name       = 'pos'
+    AND constraint_name  = 'fk_pos_location'
+    AND constraint_type  = 'FOREIGN KEY'
+);
+SET @fk_pos_location_sql := IF(@fk_pos_location_exists = 0,
+  'ALTER TABLE pos ADD CONSTRAINT fk_pos_location FOREIGN KEY (location_id) REFERENCES locations(id)',
+  'SELECT 1 AS fk_pos_location_ya_existe');
+PREPARE fk_pos_location_stmt FROM @fk_pos_location_sql;
+EXECUTE fk_pos_location_stmt;
+DEALLOCATE PREPARE fk_pos_location_stmt;
