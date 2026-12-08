@@ -51,7 +51,7 @@ const PAY_METHODS: { id: PayMethod; label: string; icon: typeof Banknote; desc: 
   // cobrar negociado editable en el paso 3. Exclusiva de dueño y
   // administrador (canUseOffer): se oculta al resto de perfiles.
   { id: 'oferta', label: 'Oferta', icon: HandCoins, desc: 'Varias monedas · precio a tratar', step: 4 },
-  { id: 'credit', label: 'Crédito', icon: HandCoins, desc: 'Queda como deuda', step: 5 },
+  { id: 'credit', label: 'Crédito', icon: HandCoins, desc: 'Queda como deuda · precio a tratar', step: 5 },
 ];
 
 // Descripciones alternativas del paso 2 cuando se cobra en moneda extranjera
@@ -201,6 +201,9 @@ export default function TouchPosPage() {
   // El vendedor edita el TOTAL A COBRAR en el paso 3 del asistente de cobro;
   // el total se reparte automáticamente entre las líneas del pedido.
   const [offerTotal, setOfferTotal] = useState(0);
+  // Crédito: el dueño y el administrador también pueden negociar el total a
+  // cobrar (igual que en la oferta) al registrar una venta a crédito.
+  const canNegotiateCredit = user?.role === 'owner' || user?.role === 'admin';
 
   // Solo monedas con tasa de pago mayor que cero
   const activeCurrencies = useMemo(() => currencies.filter(c => c.is_base || Number(c.rate) > 0), [currencies]);
@@ -307,9 +310,9 @@ export default function TouchPosPage() {
       if (multiCurrency && payParts.length === 0) toast.error('Marca al menos una moneda del cobro');
       return;
     }
-    // Oferta: el total negociado (paso 3) debe ser mayor que 0
-    if (next > 3 && payMethod === 'oferta' && !(chargeTotal > 0)) {
-      toast.error('El total de la oferta debe ser mayor que 0');
+    // Oferta/crédito: el total negociado (paso 3) debe ser mayor que 0
+    if (next > 3 && isNegotiatedSale && !(chargeTotal > 0)) {
+      toast.error(isOfferSale ? 'El total de la oferta debe ser mayor que 0' : 'El total a crédito debe ser mayor que 0');
       return;
     }
     if (next > 3 && multiCurrency) {
@@ -610,7 +613,7 @@ export default function TouchPosPage() {
     const newTotal = cart.reduce((a, item, idx) => a + item.quantity * newPrices[idx], 0);
     // Oferta: el total negociado conserva su proporción (mismo descuento)
     // cuando cambian los precios de lista por conversión de moneda o tasas.
-    if (payMethod === 'oferta' && offerTotal > 0 && cartTotal > 0 && newTotal > 0 && Math.abs(newTotal - cartTotal) > 0.005) {
+    if ((payMethod === 'oferta' || payMethod === 'credit') && offerTotal > 0 && cartTotal > 0 && newTotal > 0 && Math.abs(newTotal - cartTotal) > 0.005) {
       setOfferTotal(Math.round(offerTotal * (newTotal / cartTotal) * 100) / 100);
     }
     setCart(prev => prev.map((item, idx) => ({
@@ -706,6 +709,9 @@ export default function TouchPosPage() {
   // decimales) para que la suma que calcula el servidor coincida exactamente
   // con lo cobrado.
   const isOfferSale = payMethod === 'oferta';
+  const isCreditSale = payMethod === 'credit';
+  // Precio negociable: la oferta siempre; el crédito para dueño/admin.
+  const isNegotiatedSale = isOfferSale || (isCreditSale && canNegotiateCredit);
   const offerPrices = useMemo(() => {
     const out: Record<string, number> = {};
     if (cart.length === 0) return out;
@@ -742,7 +748,7 @@ export default function TouchPosPage() {
   // todas las cantidades son mayores que 1).
   const offerActual = cart.reduce((a, i) => a + i.quantity * linePrice(i), 0);
   // Total a cobrar según el método: oferta usa el total negociado.
-  const chargeTotal = isOfferSale ? offerActual : cartTotal;
+  const chargeTotal = isNegotiatedSale ? offerActual : cartTotal;
 
   // Equivalente del total en cada moneda activa: base → tal cual;
   // extranjeras → dividir por su tasa.
@@ -1172,9 +1178,9 @@ export default function TouchPosPage() {
         return;
       }
     }
-    // Oferta: el total negociado debe ser mayor que 0
-    if (payMethod === 'oferta' && !(chargeTotal > 0)) {
-      toast.error('El total de la oferta debe ser mayor que 0');
+    // Oferta/crédito: el total negociado debe ser mayor que 0
+    if (isNegotiatedSale && !(chargeTotal > 0)) {
+      toast.error(isOfferSale ? 'El total de la oferta debe ser mayor que 0' : 'El total a crédito debe ser mayor que 0');
       return;
     }
     // Mixto en una sola moneda: exige un monto de transferencia parcial (menor que el total)
@@ -1228,9 +1234,9 @@ export default function TouchPosPage() {
         items: cart.map(i => ({
           product_id: i.product.id,
           quantity: i.quantity,
-          // Oferta: el precio de venta FINAL negociado se envía por línea
-          // (el servidor lo acepta porque registra el método oferta).
-          unit_price: isOfferSale ? linePrice(i) : i.unit_price,
+          // Oferta/crédito: el precio de venta FINAL negociado se envía por línea
+          // (el servidor acepta precios custom de dueño/admin).
+          unit_price: isNegotiatedSale ? linePrice(i) : i.unit_price,
           cost: Number(i.product.cost ?? 0),
         })),
         // Moneda de la venta: '' = moneda base. La tasa se congela en el
@@ -1966,7 +1972,7 @@ export default function TouchPosPage() {
           {payStep >= 3 && (
             <div className="rounded-xl border p-3" style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-primary)' }}>
               <p className="text-[10px] uppercase tracking-wide" style={{ color: 'var(--text-tertiary)' }}>Total a cobrar</p>
-              <p className="text-2xl font-bold mt-0.5" style={{ color: 'var(--text-primary)' }}>{fmtMoney(cartTotal)}</p>
+              <p className="text-2xl font-bold mt-0.5" style={{ color: 'var(--text-primary)' }}>{fmtMoney(chargeTotal)}</p>
               {isForeignSale && (
                 <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-tertiary)' }}>
                   {activeCurrency?.usdRate != null && activeCurrency.usdRate !== 1 && `Tasa: 1 USD = ${activeCurrency.usdRate} ${activeCurrency.code} · `}
@@ -2119,11 +2125,12 @@ export default function TouchPosPage() {
               )}
             </div>
           )}
-          {/* Oferta: total a cobrar editable (paso 3 del asistente) */}
-          {payStep === 3 && isOfferSale && (
+          {/* Oferta/crédito: total a cobrar editable (paso 3 del asistente).
+              En crédito solo dueño y administrador (isNegotiatedSale). */}
+          {payStep === 3 && isNegotiatedSale && (
             <div className="rounded-xl border p-4 space-y-3" style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-primary)' }}>
               <div className="flex items-center justify-between">
-                <p className="label mb-0">Total a cobrar (oferta)</p>
+                <p className="label mb-0">{isOfferSale ? 'Total a cobrar (oferta)' : 'Total a cobrar (crédito)'}</p>
                 <button
                   type="button"
                   onClick={() => setOfferTotal(cartTotal)}
@@ -2149,7 +2156,7 @@ export default function TouchPosPage() {
                   : ''}
                 {Math.abs(offerActual - offerTotal) > 0.005 ? ` · se registrará ${fmtMoney(offerActual)}` : ''}
               </p>
-              {!(offerTotal > 0) && (
+              {!(chargeTotal > 0) && (
                 <p className="text-[10px] text-yellow-400">Ingresa un total mayor que 0 para continuar.</p>
               )}
             </div>
@@ -2330,6 +2337,8 @@ export default function TouchPosPage() {
                       togglePartialPay(true);
                     } else {
                       togglePartialPay(false);
+                      // Métodos sin precio negociado: descarta el total negociado.
+                      setOfferTotal(0);
                       // El método restringe las monedas: efectivo → físicas,
                       // transferencia → digitales, mixto → ambas. Si la moneda
                       // elegida deja de ser válida, cae a la primera válida.
@@ -2595,9 +2604,9 @@ export default function TouchPosPage() {
                   </span>
                 </div>
               )}
-              {isOfferSale && Math.abs(offerActual - cartTotal) > 0.005 && (
+              {isNegotiatedSale && Math.abs(offerActual - cartTotal) > 0.005 && (
                 <div className="flex items-center justify-between text-sm">
-                  <span style={{ color: 'var(--text-tertiary)' }}>{offerActual < cartTotal ? 'Descuento' : 'Recargo'} de oferta</span>
+                  <span style={{ color: 'var(--text-tertiary)' }}>{offerActual < cartTotal ? 'Descuento' : 'Recargo'} {isOfferSale ? 'de oferta' : 'a crédito'}</span>
                   <span className="font-medium" style={{ color: 'var(--text-primary)' }}>{fmtMoney(Math.abs(offerActual - cartTotal))}</span>
                 </div>
               )}
