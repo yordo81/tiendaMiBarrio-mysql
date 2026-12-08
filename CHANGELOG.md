@@ -5,6 +5,21 @@ Todos los cambios notables de este proyecto se documentan en este archivo.
 Basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y [Semantic Versioning](https://semver.org/lang/es/).
 
 
+# [1.5.0](https://github.com/yordo81/tiendaMiBarrio-mysql/compare/v1.4.0...v1.5.0) (2026-12-08)
+
+
+### Bug Fixes
+
+* **auth:** redirigir al login cuando expira la sesión ([99a55b8](https://github.com/yordo81/tiendaMiBarrio-mysql/commit/99a55b8eeb9d17763719a8461e0314972091143e))
+* **catalogo:** no romper la portada cuando falla el catálogo ([43004b2](https://github.com/yordo81/tiendaMiBarrio-mysql/commit/43004b2efa51a3fcd928a4c00040fc65f9402341))
+* **db:** schema.sql re-ejecutable sin duplicar la FK de pos ([19ba03d](https://github.com/yordo81/tiendaMiBarrio-mysql/commit/19ba03d1c16497a7859689800686a6d2abe97066))
+
+
+### Features
+
+* **monedas:** borrar solo monedas sin movimientos y reportar por moneda ([cfd5330](https://github.com/yordo81/tiendaMiBarrio-mysql/commit/cfd5330207ed2b5ed391d5036f5410124357a09c))
+* **ventas:** negociar el precio también en las ventas a crédito ([83e08bb](https://github.com/yordo81/tiendaMiBarrio-mysql/commit/83e08bbcbb6ac3e9e9b7d4cb8d542c87a957c11a))
+
 # [1.4.0](https://github.com/yordo81/tiendaMiBarrio-mysql/compare/v1.3.0...v1.4.0) (2026-11-20)
 
 
