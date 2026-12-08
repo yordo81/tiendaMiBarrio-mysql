@@ -105,8 +105,15 @@ export async function proxy(request: NextRequest) {
   // Proteger rutas del dashboard — requieren autenticación
   if (pathname.startsWith('/dashboard')) {
     if (!isAuthed) {
+      // La cookie existía pero ya no es válida = la sesión expiró. Se marca
+      // en la URL para que el login lo explique y para volver a la ruta de
+      // origen (`next`) después de autenticarse.
+      const hadSessionCookie = request.cookies.has(sessionOptions.cookieName);
       const url = request.nextUrl.clone();
       url.pathname = '/auth/login';
+      url.search = '';
+      if (hadSessionCookie) url.searchParams.set('reason', 'expired');
+      url.searchParams.set('next', pathname + request.nextUrl.search);
       const redirect = NextResponse.redirect(url);
       // Eliminar la cookie muerta para que no siga rebotando al login.
       // Debe incluir los mismos atributos (secure, sameSite) que la cookie
@@ -121,6 +128,22 @@ export async function proxy(request: NextRequest) {
       return redirect;
     }
     return NextResponse.next();
+  }
+
+  // Páginas de auth con una cookie de sesión muerta: borrarla antes de
+  // renderizar el login, para que no siga viajando en cada petición.
+  if (pathname.startsWith('/auth') && !isAuthed) {
+    const response = NextResponse.next();
+    if (request.cookies.has(sessionOptions.cookieName)) {
+      response.cookies.set(sessionOptions.cookieName, '', {
+        maxAge: 0,
+        path: '/',
+        secure: sessionOptions.cookieOptions?.secure ?? false,
+        sameSite: (sessionOptions.cookieOptions?.sameSite as 'lax' | 'strict' | 'none') ?? 'lax',
+        httpOnly: sessionOptions.cookieOptions?.httpOnly ?? true,
+      });
+    }
+    return response;
   }
 
   // Redirigir usuarios autenticados desde páginas de auth al dashboard

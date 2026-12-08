@@ -15,6 +15,21 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  // Aviso cuando se llega aquí porque la sesión expiró (lo marca el proxy
+  // al redirigir desde /dashboard o la guardia de sesión del cliente).
+  const [notice, setNotice] = useState('');
+  // Ruta a la que volver después de autenticarse (?next=...)
+  const [nextPath, setNextPath] = useState('/dashboard');
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('reason') === 'expired') {
+      setNotice('Tu sesión expiró. Inicia sesión de nuevo para continuar donde estabas.');
+    }
+    const next = params.get('next');
+    // Solo rutas internas: evita redirecciones a otro sitio tras el login
+    if (next && next.startsWith('/') && !next.startsWith('//')) setNextPath(next);
+  }, []);
 
   // Cargar la configuración del negocio para mostrar su nombre y logotipo en el login
   useEffect(() => { loadSettings(); }, [loadSettings]);
@@ -30,7 +45,7 @@ export default function LoginPage() {
       const data = await res.json();
       if (!res.ok) { setError(data.error ?? 'Error al iniciar sesión'); return; }
       setUser(data.user as AppUser);
-      router.push('/dashboard');
+      router.replace(nextPath);
     } catch { setError('Error de conexión.'); } finally { setLoading(false); }
   }
 
@@ -61,6 +76,11 @@ export default function LoginPage() {
         </div>
         <div className="card p-8">
           <h2 className="text-lg font-semibold mb-6" style={{ color: 'var(--text-primary)' }}>Iniciar sesión</h2>
+          {notice && (
+            <div className="bg-yellow-500/10 border border-yellow-500/30 rounded-lg px-4 py-3 text-yellow-400 text-sm mb-4">
+              {notice}
+            </div>
+          )}
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
               <label className="label">Correo electrónico</label>
